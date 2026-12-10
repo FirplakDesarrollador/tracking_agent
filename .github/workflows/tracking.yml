@@ -1,0 +1,64 @@
+name: Tracking paqueteras
+
+# Corre el agente (OLA + Blu Logistics + lectura de PODs) 3 veces al dia y al final
+# avisa el resumen al flujo de Power Automate ("Tracking Agent - Resumen de corrida").
+# SODIMAC NO corre aqui: es manual (login con reCAPTCHA) y se ejecuta con los .bat desde un PC de Logistica.
+on:
+  schedule:
+    # GitHub usa UTC. Colombia es UTC-5 todo el ano: 12:00 UTC = 7:00, 17:00 UTC = 12:00, 22:00 UTC = 17:00
+    - cron: "0 12 * * *"
+    - cron: "0 17 * * *"
+    - cron: "0 22 * * *"
+  workflow_dispatch:
+
+# Nunca dos corridas al mismo tiempo: la nueva espera a que termine la anterior
+concurrency:
+  group: tracking-agent
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  tracking:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Descargar el codigo
+        uses: actions/checkout@v4
+
+      - name: Instalar Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Instalar dependencias
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          # No hace falta "playwright install": Playwright solo lo usa SODIMAC (manual).
+
+      - name: Correr el agente de tracking
+        run: python main.py
+        env:
+          # Modo prueba fijo: no escribe en SAP. Para pasar a real se cambia aqui, con aprobacion de Esteban.
+          DRY_RUN: "true"
+          TRANSPORTADORES: "OLA,Blu Logistics"
+          # SAP Service Layer
+          SAP_BASE_URL: ${{ secrets.SAP_BASE_URL }}
+          SAP_COMPANY_DB: ${{ secrets.SAP_COMPANY_DB }}
+          SAP_USERNAME: ${{ secrets.SAP_USERNAME }}
+          SAP_PASSWORD: ${{ secrets.SAP_PASSWORD }}
+          # Aviso de fin de corrida (Power Automate)
+          TRACKING_NOTIFY_WEBHOOK: ${{ secrets.TRACKING_NOTIFY_WEBHOOK }}
+          # OLA (API de clientes). Sin estos secrets cae a la pagina publica de OLA (solo estado, sin POD).
+          OLA_CODIGO_CLIENTE: ${{ secrets.OLA_CODIGO_CLIENTE }}
+          OLA_APIKEY: ${{ secrets.OLA_APIKEY }}
+          # Blu Logistics = EXXE (portal Solex). Sin estos secrets solo trae el estado, sin guia ni POD.
+          EXXE_USUARIO: ${{ secrets.EXXE_USUARIO }}
+          EXXE_PASSWORD: ${{ secrets.EXXE_PASSWORD }}
+          # Lectura del POD con IA (Anthropic): apagada salvo que se cree la variable de repo USAR_IA_POD=true
+          # (Settings > Secrets and variables > Actions > Variables) Y exista el secret ANTHROPIC_API_KEY.
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          USAR_IA_POD: ${{ vars.USAR_IA_POD || 'false' }}
