@@ -28,13 +28,27 @@ class SAPClientError(Exception):
     pass
 
 
+# Tiempo maximo de espera de cada llamada a SAP (segundos): (conexion, lectura). Sin esto una
+# llamada colgada dejaria la corrida esperando para siempre. Se puede ajustar con SAP_TIMEOUT_SEG.
+_TIMEOUT_CONEXION_SEG = 15
+_TIMEOUT_LECTURA_SEG = int(os.getenv("SAP_TIMEOUT_SEG", "120"))
+
+
+class _SesionConTimeout(requests.Session):
+    """requests.Session que aplica un timeout por defecto a todas las llamadas (get/post/patch...)."""
+
+    def request(self, method, url, **kwargs):
+        kwargs.setdefault("timeout", (_TIMEOUT_CONEXION_SEG, _TIMEOUT_LECTURA_SEG))
+        return super().request(method, url, **kwargs)
+
+
 class SAPClient:
     def __init__(self, base_url: str, company_db: str, username: str, password: str, verify_ssl: bool = False):
         self.base_url = base_url.rstrip("/")
         self.company_db = company_db
         self.username = username
         self.password = password
-        self.session = requests.Session()
+        self.session = _SesionConTimeout()
         self.session.verify = verify_ssl
         if not verify_ssl:
             requests.packages.urllib3.disable_warnings()

@@ -20,14 +20,16 @@ Pensado para correr agendado (Task Scheduler, cada 2h), no como tarea
 autonoma de Claude/Cowork -- ver README.md.
 """
 import logging
+import re
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 import csv
 
 import avisos_pod
 import config
 import lector_pod
+import notify
 import novedad_entrega
 from sap_client import es_remision_de, SAPClient, SAPClientError
 from seleccion_pod import seleccionar_remision
@@ -48,6 +50,68 @@ AVISOS = []
 REVISION_VISUAL = {}
 # Decisiones tomadas por la IA en esta corrida -> logs/decisiones_ia_<fecha>.csv
 REGISTRO_IA = []
+
+# --- Resumen de la corrida (se envia a Power Automate al terminar: notify.py) ---
+# Estados SAP: 7 entregada; 3, 8, 9, 10 con novedad; 1, 2, 4, 5, 6 en proceso/transito.
+_ENTREGADAS = {"7"}
+_CON_NOVEDAD = {"3", "8", "9", "10"}
+_EN_TRANSITO = {"1", "2", "4", "5", "6"}
+_TZ_BOGOTA = timezone(timedelta(hours=-5))   # Colombia no tiene horario de verano
+_MAX_ERRORES_TEXTO = 10
+_MAX_LARGO_ERROR = 160
+
+STATS = {"entregas_revisadas": 0, "entregadas": 0, "con_novedad": 0, "en_transito": 0,
+         "pods_revisados": 0, "pods_aprobados": 0, "actualizaciones_sap": 0}
+ERRORES = []        # textos cortos de cada error (nivel ERROR del log o excepcion que corto la corrida)
+POR_TRANSPORTADOR = {}   # transportador -> contadores para el detalle del resumen
+
+
+def _contadores_de(transportador: str) -> dict:
+    return POR_TRANSPORTADOR.setdefault(transportador or "(sin transportador)", {
+        "revisadas": 0, "entregadas": 0, "con_novedad": 0, "en_transito": 0, "sin_estado": 0})
+
+
+def _texto_corto(texto) -> str:
+    """Texto de error corto y sin datos sensibles (IPs/URLs del servidor) para el resumen."""
+    t = re.sub(r"https?://\S+", "<url>", str(texto))
+    t = re.sub(r"\b\d{1,3}(?:\.\d{1,3}){3}\b(?::\d+)?", "<ip>", t)
+    host = re.sub(r"^https?://", "", config.SAP_BASE_URL or "").split("/")[0].split(":")[0]
+    if host:
+        t = t.replace(host, "<servidor>")
+    t = " ".join(t.split())
+    return t if len(t) <= _MAX_LARGO_ERROR else t[:_MAX_LARGO_ERROR - 3] + "..."
+
+
+class _RegistroErrores(logging.Handler):
+    """Guarda cada mensaje de nivel ERROR para el resumen final (no altera el log normal)."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            if record.name != "tracking_agent.notify":   # los fallos del aviso no cuentan como error del agente
+                ERRORES.append(_texto_corto(record.getMessage()))
+        except Exception:  # noqa: BLE001
+            pass
+
+
+logging.getLogger().addHandler(_RegistroErrores(level=logging.ERROR))
+
+
+def construir_resumen() -> dict:
+    """Arma el cuerpo JSON que espera el flujo de Power Automate."""
+    errores = ERRORES[:_MAX_ERRORES_TEXTO]
+    if len(ERRORES) > _MAX_ERRORES_TEXTO:
+        errores.append(f"... y {len(ERRORES) - _MAX_ERRORES_TEXTO} errores mas (ver el log de la corrida)")
+    lineas = [f"{nombre}: {c['revisadas']} revisadas, {c['entregadas']} entregadas, {c['con_novedad']} con novedad, "
+              f"{c['en_transito']} en transito, {c['sin_estado']} sin estado"
+              for nombre, c in POR_TRANSPORTADOR.items()]
+    return {
+        "fecha": f"{datetime.now(_TZ_BOGOTA):%Y-%m-%d %H:%M}",
+        "modo": "PRUEBA (DRY_RUN)" if config.DRY_RUN else "REAL",
+        **STATS,
+        "errores_total": len(ERRORES),
+        "errores_texto": "\n".join(f"- {e}" for e in errores) if errores else "Sin errores",
+        "detalle_texto": "\n".join(lineas) if lineas else "Sin entregas para revisar",
+    }
 
 
 def pod_ya_procesado(sap: SAPClient, entrega: dict) -> bool:
@@ -79,6 +143,7 @@ def registrar_fecha_ret_pod(sap: SAPClient, entrega: dict, fecha) -> None:
         return
     try:
         sap.update_fields(doc_entry, {"U_FechaRetPOD": fecha})
+        STATS["actualizaciones_sap"] += 1
         logger.info("DocEntry=%s: U_FechaRetPOD = %s", doc_entry, fecha)
     except SAPClientError as exc:
         logger.error("DocEntry=%s: no se pudo escribir U_FechaRetPOD: %s", doc_entry, exc)
@@ -124,6 +189,8 @@ def registrar_u_pod(sap: SAPClient, entrega: dict, evaluacion, pod=None, decisio
     if codigo not in ("2", "3"):
         logger.info("DocEntry=%s: U_POD no se decide automaticamente (%s)", doc_entry, evaluacion.get("motivo"))
         return
+    if codigo == "2":
+        STATS["pods_aprobados"] += 1    # POD conforme (aunque en DRY_RUN no se escriba en SAP)
     actual = str(entrega.get("U_POD") or "")
     if actual not in ("", "1", "4"):
         if actual == "2" and codigo == "3":
@@ -139,6 +206,7 @@ def registrar_u_pod(sap: SAPClient, entrega: dict, evaluacion, pod=None, decisio
         return
     try:
         sap.update_fields(doc_entry, {"U_POD": codigo})
+        STATS["actualizaciones_sap"] += 1
         logger.info("DocEntry=%s: U_POD = %s (%s)", doc_entry, codigo, evaluacion["motivo"])
     except SAPClientError as exc:
         logger.error("DocEntry=%s: no se pudo escribir U_POD: %s", doc_entry, exc)
@@ -159,6 +227,7 @@ def registrar_campos_entrega(sap: SAPClient, entrega: dict, resultado) -> None:
         return
     try:
         sap.update_fields(doc_entry, campos)
+        STATS["actualizaciones_sap"] += 1
         logger.info("DocEntry=%s: %s", doc_entry, novedad_entrega.describir(campos))
     except SAPClientError as exc:
         logger.error("DocEntry=%s: no se pudieron escribir %s: %s", doc_entry, list(campos), exc)
@@ -172,6 +241,8 @@ def adjuntar_pod(sap: SAPClient, doc_entry: int, nombre: str, contenido: bytes) 
         return
     try:
         resultado = sap.attach_pdf_to_delivery(doc_entry, nombre, contenido)
+        if resultado in ("agregado", "creado"):
+            STATS["actualizaciones_sap"] += 1
         logger.info("DocEntry=%s: POD %s en Anexos de SAP -> %s", doc_entry, nombre, resultado)
     except SAPClientError as exc:
         logger.error("DocEntry=%s: no se pudo adjuntar el POD en SAP: %s", doc_entry, exc)
@@ -182,6 +253,9 @@ def procesar_entrega(sap: SAPClient, entrega: dict) -> None:
     guia = entrega["U_NoGuia"]
     transportador = entrega["U_Transportador"]
     estado_actual = entrega.get("U_StatusEntrega")
+    STATS["entregas_revisadas"] += 1
+    por_transp = _contadores_de(transportador)
+    por_transp["revisadas"] += 1
 
     try:
         scraper = get_scraper(transportador)
@@ -196,10 +270,12 @@ def procesar_entrega(sap: SAPClient, entrega: dict) -> None:
         return
     except Exception as exc:  # noqa: BLE001 - un scraper individual no debe tumbar la corrida
         logger.error("DocEntry=%s guia=%s (%s): error inesperado en scraper: %s", doc_entry, guia, transportador, exc)
+        por_transp["sin_estado"] += 1
         return
 
     if not resultado.encontrada:
         logger.warning("DocEntry=%s guia=%s (%s): no encontrada -> %s", doc_entry, guia, transportador, resultado.error)
+        por_transp["sin_estado"] += 1
         return
 
     # POD = SOLO el escaneo de la remision de ESTA entrega (OCR del numero impreso). Se selecciona
@@ -215,6 +291,7 @@ def procesar_entrega(sap: SAPClient, entrega: dict) -> None:
         except ImportError as exc:
             logger.error("Falta la libreria de OCR (pip install rapidocr_onnxruntime): %s", exc)
         if sel and sel["pdf"]:
+            STATS["pods_revisados"] += 1
             revisar_con_ia(entrega, sel)
 
     # Novedad vista en el POD que la paquetera no reporta -> manda la del POD (decisiones_pod.csv o IA)
@@ -229,7 +306,18 @@ def procesar_entrega(sap: SAPClient, entrega: dict) -> None:
             "DocEntry=%s guia=%s (%s): estado web '%s' sin mapeo a codigo SAP",
             doc_entry, guia, transportador, resultado.estado_web,
         )
+        por_transp["sin_estado"] += 1
         return
+
+    if resultado.codigo_sap in _ENTREGADAS:
+        STATS["entregadas"] += 1
+        por_transp["entregadas"] += 1
+    elif resultado.codigo_sap in _CON_NOVEDAD:
+        STATS["con_novedad"] += 1
+        por_transp["con_novedad"] += 1
+    elif resultado.codigo_sap in _EN_TRANSITO:
+        STATS["en_transito"] += 1
+        por_transp["en_transito"] += 1
 
     if resultado.codigo_sap == estado_actual:
         logger.info("DocEntry=%s guia=%s (%s): sin cambios (estado=%s)", doc_entry, guia, transportador, estado_actual)
@@ -243,6 +331,7 @@ def procesar_entrega(sap: SAPClient, entrega: dict) -> None:
         else:
             try:
                 sap.update_delivery_status(doc_entry, resultado.codigo_sap)
+                STATS["actualizaciones_sap"] += 1
             except SAPClientError as exc:
                 logger.error("DocEntry=%s: fallo el PATCH a SAP: %s", doc_entry, exc)
                 return
@@ -285,7 +374,7 @@ def guardar_registro_ia() -> None:
     logger.info("Decisiones de la IA: %d -> %s", len(REGISTRO_IA), ruta.name)
 
 
-def main() -> None:
+def ejecutar() -> None:
     logger.info("=== Inicio corrida (DRY_RUN=%s, IA POD=%s) ===", config.DRY_RUN, config.USAR_IA_POD)
 
     sap = SAPClient(
@@ -311,6 +400,17 @@ def main() -> None:
         sap.logout()
 
     logger.info("=== Fin corrida ===")
+
+
+def main() -> None:
+    """Corre el agente y, pase lo que pase (incluso una excepcion), avisa el resumen a Power Automate."""
+    try:
+        ejecutar()
+    except Exception as exc:  # noqa: BLE001 - se registra para el resumen y se vuelve a lanzar
+        ERRORES.append(_texto_corto(f"La corrida se corto por una excepcion: {type(exc).__name__}: {exc}"))
+        raise
+    finally:
+        notify.enviar_resumen(construir_resumen())
 
 
 if __name__ == "__main__":
