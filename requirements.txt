@@ -1,0 +1,11 @@
+requests>=2.31
+beautifulsoup4>=4.12
+python-dotenv>=1.0
+pypdf>=4.0  # separar la remision (POD) del escaneo de entrega
+pillow>=10.0  # armar PDF con las imagenes de guia/remision de EXXE
+
+# Playwright: lectura del HUB de proveedores de SODIMAC (hub_sodimac.py) con el Edge del equipo.
+# revisar_sodimac.bat lo instala si falta. Si el equipo no tiene Edge:
+#   python -m playwright install chromium
+playwright>=1.40
+rapidocr_onnxruntime>=1.2  # OCR local: numero de remision y recuadro 'Recibi conforme' del POD

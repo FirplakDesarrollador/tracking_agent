@@ -1,0 +1,49 @@
+# Credenciales / configuracion local
+.env
+.env.*
+!.env.example
+
+# Entornos virtuales de Python
+.venv/
+.venv_original/
+venv/
+env/
+
+# Cache de Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Logs
+logs/
+*.log
+
+# Carpetas con datos de clientes / salidas de corridas
+guias_descargadas/
+revision_pods/
+Claude outputs/
+Claude outputs*/
+
+# Archivos de datos (salidas: CSV, JSON, Excel, PDF, imagenes)
+*.csv
+*.json
+*.xlsx
+*.xls
+*.pdf
+*.jpg
+*.jpeg
+*.png
+*_salida.txt
+
+# Perfiles y sesiones de navegador (Playwright / Edge, HUB SODIMAC)
+*storage_state*
+.auth/
+user_data*/
+hub_perfil/
+
+# Sistema / editores
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
